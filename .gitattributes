@@ -1,0 +1,13 @@
+# Always store LF in the repository and check out LF everywhere.
+#
+# CI clones and builds from these files; a CRLF checkout changes byte content,
+# so any hash or content assertion compares against something different than
+# what was committed. The AnyKernel3 shell script is the sharpest case: a CRLF
+# shebang or line ending makes the installer fail on the device, not in CI.
+* text=auto eol=lf
+
+# Binary: never translate.
+*.png binary
+*.jpg binary
+*.zip binary
+*.img binary
