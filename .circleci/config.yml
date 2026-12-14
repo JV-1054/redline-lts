@@ -5,7 +5,8 @@ version: 2.1
 # One job: fetch the pinned kernel source, apply the one patch this
 # repository carries, build it with that source's own device defconfig, and
 # package the result as a stock AnyKernel3 zip. The configuration changes are
-# the release string and the 300 Hz tick rate, listed in config/redline.fragment.
+# the release string, the 500 Hz tick rate and noop, listed in
+# config/redline.fragment.
 
 executors:
   redline:

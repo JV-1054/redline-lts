@@ -27,8 +27,8 @@ CONFIG_LOCALVERSION="-Redline"
 # --- Timer frequency: 500 Hz ---------------------------------------------
 # arm64 sources kernel/Kconfig.hz for "Timer frequency", and that file offers
 # only HZ_100, HZ_250, HZ_300 and HZ_1000, defaulting to HZ_250. There is no
-# HZ_500 to select, which is why asking for 500 Hz on this kernel resolves
-# back to 250: olddefconfig will not keep a symbol Kconfig does not define.
+# HZ_500 to select: olddefconfig will not keep a symbol Kconfig does not
+# define, so the choice simply stays on its 250 default.
 #
 # arch/arm/Kconfig does have HZ_200 and HZ_500, but arm64 never reads it.
 #
@@ -37,9 +37,12 @@ CONFIG_LOCALVERSION="-Redline"
 CONFIG_HZ_500=y
 # CONFIG_HZ is an int derived from that member and is never written by hand.
 
-# --- I/O scheduler -------------------------------------------------------
-# FIOPS, also a choice member. It is single-queue, like the cfq it replaces:
-# this device's sda has no mq_ops and SCSI_MQ_DEFAULT stays off, so an mq
-# elevator could not attach at all.
-CONFIG_DEFAULT_FIOPS=y
+# --- I/O scheduler: noop -------------------------------------------------
+# This device's sda is a legacy single-queue request queue: no mq_ops, and
+# SCSI_MQ_DEFAULT stays off. "none" is therefore not available either -- it is
+# an mq-only special case in elevator_switch (block/elevator.c), guarded by
+# q->mq_ops, and fails there with -EINVAL.
+#
+# The single-queue member that means "no scheduler" is noop:
+CONFIG_DEFAULT_NOOP=y
 # CONFIG_DEFAULT_IOSCHED is a string derived from that member.
