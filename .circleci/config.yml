@@ -1,0 +1,388 @@
+version: 2.1
+
+# Redline 4.14.357 for the Galaxy S10e (SM-G970F / beyond0lte).
+#
+# One job: fetch the pinned kernel source, apply the one patch this
+# repository carries, build it with that source's own device defconfig, and
+# package the result as a stock AnyKernel3 zip. The configuration changes are
+# the release string and the 300 Hz tick rate, listed in config/redline.fragment.
+
+executors:
+  redline:
+    docker:
+      - image: cimg/base:2024.05
+    resource_class: large
+    working_directory: ~/redline
+
+jobs:
+  build:
+    executor: redline
+    environment:
+      KERNEL_REPO: Infinity-X-Project/android_kernel_samsung_exynos9820
+      KERNEL_REF: 29e78cbf
+      # The tree carries its root driver as a git submodule, mounted at
+      # KernelSU/ and reached through the committed symlink
+      # drivers/kernelsu -> ../KernelSU/kernel. A tarball does not carry a
+      # submodule, so the core is fetched separately at the same commit and
+      # the symlink is recreated here.
+      KAZESU_REPO: LeDrew2017/KazeSU
+      KAZESU_REF: 4ae40695c037854c907a0bdb0f330ad2074a462f
+      AK3_REF: 41f04bdb4ee30a44e429c2c1131d5e8bb32b15f1
+      KBUILD_BUILD_USER: Juniper
+      KBUILD_BUILD_HOST: redline
+      TZ: UTC
+    steps:
+      - checkout
+      - run:
+          name: Install build tools
+          command: |
+            set -euo pipefail
+            sudo apt-get update -qq
+            sudo apt-get install -y -qq bc bison flex libssl-dev libelf-dev cpio python3 zip unzip xz-utils lz4 device-tree-compiler patch git
+      - run:
+          name: Fetch the toolchain
+          command: |
+            set -euo pipefail
+            mkdir -p "$HOME/tc"
+            cd "$HOME/tc"
+            curl -fL --retry 3 -o tc.tar.gz "https://github.com/ravindu644/Android-Kernel-Tutorials/releases/download/toolchains/clang-r510928.tar.gz"
+            tar -xf tc.tar.gz
+            rm -f tc.tar.gz
+            find "$HOME/tc" -maxdepth 4 -type f -name clang -path '*/bin/*' | head
+      - run:
+          name: Fetch the kernel source
+          command: |
+            set -euo pipefail
+            rm -rf src
+            mkdir -p src
+            curl -fL --retry 3 -o k.tar.gz "https://codeload.github.com/$KERNEL_REPO/tar.gz/$KERNEL_REF"
+            tar -xzf k.tar.gz -C src --strip-components=1
+            rm -f k.tar.gz
+            # The source is the one that was pinned, and it carries its own root.
+            grep -qx 'VERSION = 4' src/Makefile
+            grep -qx 'PATCHLEVEL = 14' src/Makefile
+            grep -qx 'SUBLEVEL = 357' src/Makefile
+            test -f src/fs/susfs.c || { echo "MISSING: src/fs/susfs.c"; exit 1; }
+            test -d src/fs/nomount || { echo "MISSING: src/fs/nomount"; exit 1; }
+            test -f src/arch/arm64/configs/exynos9820-beyond0lte_defconfig || { echo "MISSING: beyond0lte defconfig"; exit 1; }
+      - run:
+          name: Mount KazeSU where the tree expects it
+          command: |
+            set -euo pipefail
+            # A clone, not a tarball. KazeSU's Kbuild refuses to build a copy:
+            # $(KSU_SRC)/../.git must exist, and when it does, the version code
+            # and full name are derived from git (rev-list --count, describe
+            # --tags, rev-parse). The repo root therefore has to sit exactly
+            # where the tree's submodule mounts it, src/KernelSU, with
+            # kernel/Kbuild inside.
+            #
+            # Blobless, not shallow: Kbuild derives the version from history
+            # (describe --abbrev=0 --tags, rev-list --count HEAD), and a
+            # --depth=1 clone has neither -- describe fails and the tag falls
+            # back to a hardcoded v4.1.0. --filter=blob:none keeps every
+            # commit and tag while skipping file contents this step never
+            # reads, and leaves .git/shallow absent, which is what Kbuild's
+            # "--unshallow" guard tests for.
+            rm -rf "src/KernelSU"
+            git clone --quiet --filter=blob:none \
+              --branch legacy "https://github.com/$KAZESU_REPO.git" "src/KernelSU"
+            test -e src/KernelSU/.git || { echo "no git repo at src/KernelSU"; exit 1; }
+            test "$(git -C src/KernelSU rev-parse HEAD)" = "$KAZESU_REF" \
+              || { echo "KazeSU HEAD is not $KAZESU_REF"; exit 1; }
+            # History must be present, or Kbuild silently degrades: with no
+            # tags, describe fails and the reported tag falls back to a
+            # hardcoded v4.1.0, and rev-list --count collapses to 1.
+            KSU_ENTRIES="$(git -C src/KernelSU rev-list --count HEAD)"
+            test "$KSU_ENTRIES" -gt 4000 \
+              || { echo "KazeSU history is truncated ($KSU_ENTRIES commits)"; exit 1; }
+            KSU_TAG="$(git -C src/KernelSU describe --abbrev=0 --tags 2>/dev/null)" \
+              || { echo "KazeSU has no reachable tag"; exit 1; }
+            echo "-- KazeSU $KSU_TAG, $KSU_ENTRIES commits, $(git -C src/KernelSU rev-parse --short=8 HEAD)"
+
+            # The submodule's own layout: <repo>/kernel/ is what
+            # drivers/kernelsu points at. Every guard names itself, because a
+            # bare `test -f` exits 1 with no output and only the log tail is
+            # kept.
+            need() { test -e "$1" || { echo "MISSING: $1"; exit 1; }; }
+            need src/KernelSU/kernel/Kconfig
+            need src/KernelSU/kernel/Kbuild
+            need src/KernelSU/kernel/compat/kernel_compat.c
+            need src/KernelSU/kernel/compat/kernel_compat.h
+            # It has to be a core that knows 4.14, not one that needs 5.x.
+            grep -q 'KERNEL_VERSION(4, 14, 0)' src/KernelSU/kernel/compat/kernel_compat.c \
+              || { echo "core has no 4.14 path"; exit 1; }
+
+            # Recreate the tree's committed symlink `drivers/kernelsu ->
+            # ../KernelSU/kernel`. tar could not create it (the submodule it
+            # points at is absent from a tarball), so it may be dangling or
+            # missing entirely; create it only if it does not already resolve.
+            if [ -e src/drivers/kernelsu/Kconfig ] && [ -e src/drivers/kernelsu/Kbuild ]; then
+              echo "-- drivers/kernelsu already resolves; keeping it"
+            else
+              rm -rf src/drivers/kernelsu
+              ln -s ../KernelSU/kernel src/drivers/kernelsu
+              echo "-- created drivers/kernelsu -> ../KernelSU/kernel"
+            fi
+
+            # Prove the tree's own wiring reaches the mounted core.
+            need src/drivers/kernelsu/Kconfig
+            need src/drivers/kernelsu/Kbuild
+            need src/KernelSU/kernel/compat/kernel_compat.c
+            grep -qx 'obj-$(CONFIG_KSU) += kernelsu/' src/drivers/Makefile \
+              || { echo "drivers/Makefile lost the kernelsu/ entry"; exit 1; }
+            grep -qx 'source "drivers/kernelsu/Kconfig"' src/drivers/Kconfig \
+              || { echo "drivers/Kconfig lost the kernelsu source"; exit 1; }
+      - run:
+          name: Assert the tree wiring
+          command: |
+            set -euo pipefail
+            # SUSFS v2.4.0 and NoMount are the tree's own, not vendored in.
+            grep -rq '#define SUSFS_VERSION "v2.4.0"' src/fs src/include \
+              || { echo "SUSFS is not v2.4.0"; exit 1; }
+            need() { test -e "$1" || { echo "MISSING: $1"; exit 1; }; }
+            need src/fs/nomount/nomount.c
+            need src/fs/nomount/nomount.h
+            grep -q 'nomount' src/fs/Kconfig || { echo "fs/Kconfig has no nomount"; exit 1; }
+            grep -q 'nomount' src/fs/Makefile || { echo "fs/Makefile has no nomount"; exit 1; }
+            grep -q 'susfs_is_inode_sus_path' src/fs/namei.c \
+              || { echo "fs/namei.c does not call SUSFS"; exit 1; }
+      - run:
+          name: Apply the tree patches
+          command: |
+            set -euo pipefail
+
+            # arm64's "Timer frequency" choice lives in kernel/Kconfig.hz and
+            # offers only 100/250/300/1000, defaulting to 250. Without this
+            # member, asking for 500 Hz selects a symbol that does not exist
+            # and olddefconfig resolves the choice back to 250 -- which is
+            # exactly what upstream 4.14 does, not a bug in the config.
+            python3 port/make-hz500-available.py src/kernel/Kconfig.hz
+            grep -q 'config HZ_500' src/kernel/Kconfig.hz \
+              || { echo "kernel/Kconfig.hz has no HZ_500 member"; exit 1; }
+            grep -q 'default 500 if HZ_500' src/kernel/Kconfig.hz \
+              || { echo "CONFIG_HZ has no 500 default"; exit 1; }
+
+            # RFC 4941 temporary addresses allocated in the NAPI softirq.
+            python3 port/fix-ipv6-tempaddr-414.py \
+              src/net/ipv6/addrconf.c src/include/net/if_inet6.h
+            # Both scripts refuse a drifted tree and verify their own result;
+            # assert the outcomes here too, so the build cannot continue with
+            # a half-applied patch.
+            grep -q 'REDLINE_414_TEMPADDR' src/net/ipv6/addrconf.c
+            grep -q 'queue_work(addrconf_wq, &idev->tempaddr_work);' src/net/ipv6/addrconf.c
+            grep -q 'IF_TEMPADDR_PENDING' src/include/net/if_inet6.h
+            grep -q 'tempaddr_work' src/include/net/if_inet6.h
+      - run:
+          name: Build the kernel
+          no_output_timeout: 60m
+          command: |
+            set -euo pipefail
+            BIN=""
+            while IFS= read -r cand; do
+              d=$(dirname "$cand")
+              if [ -x "$d/clang" ] && [ -x "$d/ld.lld" ] && [ -x "$d/llvm-ar" ]; then
+                BIN="$d"; break
+              fi
+            done < <(find "$HOME/tc" -maxdepth 5 -type f -name clang -path '*/bin/*')
+            if [ -z "$BIN" ]; then
+              echo "no complete toolchain bin dir found; tree follows:"
+              find "$HOME/tc" -maxdepth 3 | head -40
+              exit 1
+            fi
+            echo "using toolchain bin: $BIN"
+            export PATH="$BIN:$PATH"
+            export LD_LIBRARY_PATH="$(dirname "$BIN")/lib:${LD_LIBRARY_PATH:-}"
+            ROOT="$PWD"
+            cd src
+            mkdir -p "$ROOT/out"
+            ARGS=(
+              -j"$(nproc)"
+              ARCH=arm64
+              CROSS_COMPILE="$BIN/aarch64-linux-gnu-"
+              CROSS_COMPILE_ARM32="$BIN/arm-linux-gnueabi-"
+              CC="$BIN/clang"
+              CLANG_TRIPLE="$BIN/aarch64-linux-gnu-"
+              LLVM=1
+              LLVM_IAS=1
+              AR="$BIN/llvm-ar"
+              NM="$BIN/llvm-nm"
+              LD="$BIN/ld.lld"
+              STRIP="$BIN/llvm-strip"
+              OBJCOPY="$BIN/llvm-objcopy"
+              OBJDUMP="$BIN/llvm-objdump"
+              READELF="$BIN/llvm-readelf"
+              HOSTCC="$BIN/clang"
+              HOSTCXX="$BIN/clang++"
+              O="$ROOT/out"
+            )
+            make "${ARGS[@]}" exynos9820-beyond0lte_defconfig
+
+            # The configuration changes this repository makes, and all of them.
+            sed -i 's/^CONFIG_LOCALVERSION=.*/CONFIG_LOCALVERSION="-Redline"/' "$ROOT/out/.config"
+
+            # The release string is VERSION.PATCHLEVEL.SUBLEVEL + EXTRAVERSION
+            # + CONFIG_LOCALVERSION. The tree sets EXTRAVERSION = -openela in
+            # its top-level Makefile, which lands in the middle and is not
+            # part of the name this build is meant to carry, so it is cleared
+            # here. Build 110's banner was 4.14.357-openela-Redline.
+            sed -i 's/^EXTRAVERSION = .*/EXTRAVERSION =/' Makefile
+            grep -q '^EXTRAVERSION =$' Makefile \
+              || { echo "could not clear EXTRAVERSION in the top-level Makefile"; exit 1; }
+
+            # Pin the rest of the release string by taking scm_version out of
+            # it. The tree is a tarball extracted over a git checkout, so
+            # setlocalversion finds a dirty repo and appends "+"
+            # (LOCALVERSION_AUTO is off, so it takes the --short path).
+            # LOCALVERSION set in the environment makes it skip scm_version
+            # entirely, which is the same switch the Makefile honours, so the
+            # banner is 4.14.357-Redline and nothing else. The Image is
+            # asserted against that below, so this cannot silently drift.
+            export LOCALVERSION=
+
+            # pin_choice <prefix> <member>: conf stores a choice as exactly one
+            # selected member, so .config holds either
+            #   CONFIG_SYM_CHOSEN=y          (that member's own line)
+            #   # CONFIG_SYM_CHOSEN is not set  (one sibling line)
+            # and nothing else -- build 106's dump had CONFIG_HZ_250=y with no
+            # HZ_500 line at all. Both shapes are therefore handled: an existing
+            # sibling line for the wanted member is flipped to =y, everything
+            # else under the prefix is cleared, and if no line for the wanted
+            # member exists it is appended.
+            #
+            # Only symbols sharing the prefix are touched. A whole-file sweep
+            # would clear unrelated =y symbols (CONFIG_NO_HZ_IDLE,
+            # CONFIG_IOSCHED_FIOPS, CONFIG_KSU, ...) that merely contain "HZ".
+            #
+            # The two sed patterns must stay separate -e expressions: a
+            # commented member has no "=" for the first to match.
+            pin_choice() {
+              local pfx="$1" chosen="$2" sym hit=0
+              for sym in $(sed -n -e 's/^CONFIG_\([A-Za-z0-9_]*\)=y$/\1/p' \
+                                  -e 's/^# CONFIG_\([A-Za-z0-9_]*\) is not set$/\1/p' \
+                                  "$ROOT/out/.config" | sort -u); do
+                case "$sym" in "${pfx}"?*) ;; *) continue ;; esac
+                if [ "$sym" = "$chosen" ]; then
+                  sed -i -e "s/^# CONFIG_${sym} is not set/CONFIG_${sym}=y/" \
+                         -e "s/^CONFIG_${sym}=y$/CONFIG_${sym}=y/" "$ROOT/out/.config"
+                else
+                  sed -i "s/^CONFIG_${sym}=y/# CONFIG_${sym} is not set/" "$ROOT/out/.config"
+                fi
+              done
+              grep -qx "CONFIG_${chosen}=y" "$ROOT/out/.config" || {
+                echo "CONFIG_${chosen}=y" >> "$ROOT/out/.config"
+                echo "-- appended CONFIG_${chosen}=y (no line existed)"
+              }
+              grep -qx "CONFIG_${chosen}=y" "$ROOT/out/.config" || {
+                echo "cannot pin CONFIG_${chosen}"
+                exit 1
+              }
+            }
+
+            # 500 Hz, and no I/O scheduler.
+            #
+            # "none" is not a scheduler this kernel registers; it is an mq-only
+            # special case in elevator_switch (block/elevator.c) that detaches
+            # the elevator, guarded by `q->mq_ops`. This device's sda is a
+            # legacy single-queue request queue -- CONFIG_SCSI_MQ_DEFAULT is
+            # off -- so "none" there fails with -EINVAL. The single-queue member
+            # that means "no scheduler" is noop (block/noop-iosched.c).
+            pin_choice HZ_ HZ_500
+            pin_choice DEFAULT_ DEFAULT_NOOP
+
+            make "${ARGS[@]}" olddefconfig
+
+            # Asserted before compiling, so a silent override fails in seconds.
+            # Each one names itself: a bare `grep -qx` that fails exits 1 with
+            # no output, and only the log tail is kept.
+            want() {
+              grep -qx "$1" "$ROOT/out/.config" || { echo "CONFIG ASSERT FAILED: $1"; exit 1; }
+            }
+
+            # Ground truth for the timer and iopsched choices, printed before
+            # the asserts so a failure arrives with the resolved values.
+            echo "--- as resolved ---"
+            grep -E '^CONFIG_(HZ|HZ_[0-9]+|DEFAULT_[A-Z]+|DEFAULT_IOSCHED|IOSCHED_FIOPS|HZ_FIXED)=' \
+              "$ROOT/out/.config" | sed 's/^/    /'
+            want 'CONFIG_LOCALVERSION="-Redline"'
+            want 'CONFIG_HZ_500=y'
+            want '# CONFIG_HZ_100 is not set'
+            want 'CONFIG_DEFAULT_IOSCHED="noop"'
+            want 'CONFIG_DEFAULT_NOOP=y'
+            want '# CONFIG_DEFAULT_FIOPS is not set'
+
+            # --- KazeSU ------------------------------------------------------
+            # Mirrors the source defconfig exactly. The hook method is a
+            # mutually exclusive choice and that defconfig selects KSU_SUSFS,
+            # which is also what builds the tree's own fs/susfs.c. Do not
+            # expect KSU_MANUAL_HOOK here; it is a sibling in the same choice,
+            # so asserting it would only ever fail.
+            want 'CONFIG_KSU=y'
+            want 'CONFIG_KSU_SUSFS=y'
+            want '# CONFIG_KSU_MANUAL_HOOK is not set'
+            want '# CONFIG_KSU_TRACEPOINT_HOOK is not set'
+            want '# CONFIG_KSU_TAMPER_SYSCALL_TABLE is not set'
+
+            # --- SUSFS and NoMount --------------------------------------------
+            want 'CONFIG_NOMOUNT=y'
+
+            # The mounted core is the pinned one, and it knows this kernel.
+            test -f drivers/kernelsu/Kbuild || { echo "KazeSU core not mounted"; exit 1; }
+            grep -q 'KERNEL_VERSION(4, 14, 0)' drivers/kernelsu/compat/kernel_compat.c \
+              || { echo "mounted core has no 4.14 path"; exit 1; }
+
+            make "${ARGS[@]}" Image
+
+            test -s "$ROOT/out/arch/arm64/boot/Image" || { echo "Image is empty"; exit 1; }
+
+            # The release string is read back from the Image itself, never
+            # assumed: scripts/setlocalversion appends a "+" whenever the
+            # source tree is a dirty git checkout, which a tarball extracted
+            # over the real tree is, so the banner is not simply the name
+            # given here. Print whatever was actually embedded so a mismatch
+            # arrives with the value that is in the binary.
+            BANNER=$(grep -a -o -m1 'Linux version [^ ]*' "$ROOT/out/arch/arm64/boot/Image" || true)
+            echo "image banner: ${BANNER:-<none found>}"
+            test "$BANNER" = "Linux version 4.14.357-Redline" \
+              || { echo "Image does not report 4.14.357-Redline"; exit 1; }
+            grep -a -q 'ksu_handle_execveat' "$ROOT/out/arch/arm64/boot/Image" \
+              || { echo "Image carries no KazeSU"; exit 1; }
+            echo "built Image: $(stat -c %s "$ROOT/out/arch/arm64/boot/Image") bytes"
+      - run:
+          name: Assemble the AnyKernel3 zip
+          command: |
+            set -euo pipefail
+            rm -rf ak3 ak3.tar.gz
+            mkdir ak3
+            curl -fL --retry 3 -o ak3.tar.gz "https://codeload.github.com/osm0sis/AnyKernel3/tar.gz/$AK3_REF"
+            tar -xzf ak3.tar.gz -C ak3 --strip-components=1
+            rm -f ak3.tar.gz
+            cp anykernel/anykernel.sh ak3/anykernel.sh
+            cp out/arch/arm64/boot/Image ak3/Image
+            # AnyKernel3's own installer, unmodified: it reads the boot image
+            # already on the phone and replaces only the kernel in it.
+            test -f ak3/META-INF/com/google/android/update-binary || { echo "AnyKernel3 has no update-binary"; exit 1; }
+            test -f ak3/META-INF/com/google/android/updater-script || { echo "AnyKernel3 has no updater-script"; exit 1; }
+            test -f ak3/tools/ak3-core.sh || { echo "AnyKernel3 has no ak3-core.sh"; exit 1; }
+            (cd ak3 && zip -r9 "$OLDPWD/redline-4.14.357-anykernel.zip" . -x '.git*')
+            unzip -l redline-4.14.357-anykernel.zip
+      - run:
+          name: Collect the outputs
+          command: |
+            set -euo pipefail
+            rm -rf deliver
+            mkdir deliver
+            cp redline-4.14.357-anykernel.zip deliver/
+            cp out/arch/arm64/boot/Image deliver/Image
+            cp out/.config deliver/kernel.config
+            ls -l deliver
+      - store_artifacts:
+          path: deliver
+          destination: redline
+
+workflows:
+  redline:
+    jobs:
+      - build:
+          filters:
+            branches:
+              only: main

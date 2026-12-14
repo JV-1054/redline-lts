@@ -1,0 +1,45 @@
+# The configuration this repository changes on top of the source tree's own
+# exynos9820-beyond0lte_defconfig.
+#
+# These are not appended to .config: they are the intent, applied by
+# pin_choice in .circleci/config.yml, which selects the named choice member and
+# clears its siblings by reading the members back out of the resolved .config.
+#
+# The hook backend is deliberately NOT overridden. The source defconfig makes
+# "KernelSU Hooking Method" explicit, and only one member may win:
+#
+#   CONFIG_KSU_SUSFS=y
+#   # CONFIG_KSU_MANUAL_HOOK is not set
+#   # CONFIG_KSU_TRACEPOINT_HOOK is not set
+#   # CONFIG_KSU_TAMPER_SYSCALL_TABLE is not set
+#
+# KSU_SUSFS is also what gates the tree's own fs/susfs.c, and its dependencies
+# (THREAD_INFO_IN_TASK && 64BIT) both hold here. Do not add
+# CONFIG_KSU_MANUAL_HOOK=y: it is a sibling in the same choice, so setting it
+# silently drops SUSFS instead of enabling anything.
+
+# --- Identity ------------------------------------------------------------
+# The tree ships "-⚡ FrEeRuNnErKeRnEl-v3.9-r2 ⚡", which is not ASCII and does
+# not boot-report as this project. CONFIG_LOCALVERSION_AUTO is off, so the
+# release is exactly this string plus the kernel version.
+CONFIG_LOCALVERSION="-Redline"
+
+# --- Timer frequency: 500 Hz ---------------------------------------------
+# arm64 sources kernel/Kconfig.hz for "Timer frequency", and that file offers
+# only HZ_100, HZ_250, HZ_300 and HZ_1000, defaulting to HZ_250. There is no
+# HZ_500 to select, which is why asking for 500 Hz on this kernel resolves
+# back to 250: olddefconfig will not keep a symbol Kconfig does not define.
+#
+# arch/arm/Kconfig does have HZ_200 and HZ_500, but arm64 never reads it.
+#
+# So port/make-hz500-available.py adds the member to kernel/Kconfig.hz (plus
+# the matching CONFIG_HZ default), and only then:
+CONFIG_HZ_500=y
+# CONFIG_HZ is an int derived from that member and is never written by hand.
+
+# --- I/O scheduler -------------------------------------------------------
+# FIOPS, also a choice member. It is single-queue, like the cfq it replaces:
+# this device's sda has no mq_ops and SCSI_MQ_DEFAULT stays off, so an mq
+# elevator could not attach at all.
+CONFIG_DEFAULT_FIOPS=y
+# CONFIG_DEFAULT_IOSCHED is a string derived from that member.

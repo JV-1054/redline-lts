@@ -1,0 +1,9 @@
+# Local scratch: build tooling, downloaded artifacts and device images.
+/tools/
+/artifacts/
+/build.log
+__pycache__/
+
+# Never commit private keys used for CI access.
+circleci_deploy_key*
+*.pem
