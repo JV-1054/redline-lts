@@ -25,15 +25,18 @@
 CONFIG_LOCALVERSION="-Redline"
 
 # --- Timer frequency: 500 Hz ---------------------------------------------
-# arm64 sources kernel/Kconfig.hz for "Timer frequency", and that file offers
-# only HZ_100, HZ_250, HZ_300 and HZ_1000, defaulting to HZ_250. There is no
-# HZ_500 to select: olddefconfig will not keep a symbol Kconfig does not
-# define, so the choice simply stays on its 250 default.
+# As the tree ships, arm64 sources kernel/Kconfig.hz for "Timer frequency", and
+# that file offers only HZ_100, HZ_250, HZ_300 and HZ_1000, defaulting to
+# HZ_250. In that unpatched state there is no HZ_500 to select: olddefconfig
+# will not keep a symbol Kconfig does not define, so nothing selects it and the
+# choice stays on its 250 default.
 #
 # arch/arm/Kconfig does have HZ_200 and HZ_500, but arm64 never reads it.
 #
 # So port/make-hz500-available.py adds the member to kernel/Kconfig.hz (plus
-# the matching CONFIG_HZ default), and only then:
+# the matching CONFIG_HZ default). With that in place HZ_500 is a real member,
+# this line selects it, and .circleci/config.yml asserts CONFIG_HZ_500=y -- the
+# kernel this repository builds runs at 500 Hz, not 250:
 CONFIG_HZ_500=y
 # CONFIG_HZ is an int derived from that member and is never written by hand.
 
